@@ -1,0 +1,90 @@
+# =============================================================================
+# DropCrawler — в репозитории только исходный код проекта и скрипт авторизации.
+# Всё остальное (секреты, окружение, артефакты, IDE) — игнорируется.
+# =============================================================================
+
+# --- Секреты и авторизация (никогда не коммитить) ---
+.env
+.env.*
+!.env.example
+dropbox_tokens.json
+dropbox_auth_request.json
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+*.egg
+MANIFEST
+.pytest_cache/
+.mypy_cache/
+.dmypy.json
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+*.cover
+
+# --- Окружение и сборка ---
+venv/
+.venv/
+env/
+ENV/
+.env.bak
+venv.bak/
+build/
+dist/
+*.manifest
+*.spec
+
+# --- Логи и артефакты ---
+logs/
+*.log
+pip-log.txt
+pip-delete-this-directory.txt
+
+# --- Локальные и тестовые файлы (не продакшен) ---
+test.xml
+test_*.py
+test_*.json
+*.local.*
+local_settings.py
+db.sqlite3
+db.sqlite3-journal
+dp_info_old.py
+cleanup_duplicates.py
+
+# --- IDE и редакторы ---
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.spyderproject
+.spyproject
+.ropeproject
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Документация/черновики (опционально) ---
+/site
+docs/_build/
+
+# --- Прочее ---
+.cache
+.pdm.toml
+.pdm-python
+.pdm-build/
+__pypackages__/
+celerybeat-schedule
+celerybeat.pid
+.pypirc

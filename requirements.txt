@@ -1,0 +1,16 @@
+# Асинхронные библиотеки
+dropbox>=12.0.2
+aiohttp>=3.13.3
+asyncpg>=0.31.0
+
+# SQLAlchemy 2
+sqlalchemy[asyncio]>=2.0.46
+
+# PostgreSQL
+psycopg2-binary>=2.9.11
+
+# Telegram
+aiogram>=3.25.0
+
+# Утилиты
+python-dotenv>=1.2.1
