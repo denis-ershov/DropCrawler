@@ -320,6 +320,14 @@ class TelegramManager:
             except TelegramAPIError as e:
                 error_str = str(e).lower()
 
+                # Неретраимая ошибка: бот не является участником канала
+                if 'bot is not a member of the channel chat' in error_str:
+                    logger.error(
+                        "Telegram error: bot is not a member of the channel chat. "
+                        "Добавьте бота в канал и дайте ему права отправки сообщений."
+                    )
+                    return False
+
                 # Для rate limit ошибок - ждем дольше
                 if 'rate limit' in error_str or 'too many requests' in error_str:
                     wait_time = 10.0 * (attempt + 1)

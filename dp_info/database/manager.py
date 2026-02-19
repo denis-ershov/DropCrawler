@@ -468,6 +468,9 @@ class DatabaseManager:
             return 0
 
     async def _bulk_insert_records(self, session: AsyncSession, items: List[Dict]) -> None:
+        """Пробует массовую вставку; при конфликте по UNIQUE (link, uid) откатывает и
+        переходит на безопасную поштучную вставку.
+        """
         import uuid as uuid_mod
 
         try:
@@ -494,40 +497,32 @@ class DatabaseManager:
                         "tree_structure": item.get("tree_structure"),
                     }
                 )
+
             await session.run_sync(
                 lambda sync_session: sync_session.bulk_insert_mappings(
                     DropboxFile, records_to_insert
                 )
             )
             logger.debug(f"Bulk inserted {len(records_to_insert)} records")
+
+        except IntegrityError as e:
+            # Конфликт уникального индекса ломает текущую транзакцию — откатываем
+            logger.error(f"IntegrityError in bulk insert (likely duplicates): {e}")
+            await session.rollback()
+            # Переходим на безопасную поштучную вставку
+            await self._fallback_insert_records(session, items)
+
         except Exception as e:
             logger.error(f"Error in bulk insert: {e}")
+            await session.rollback()
             await self._fallback_insert_records(session, items)
 
     async def _fallback_insert_records(self, session: AsyncSession, items: List[Dict]) -> None:
-        logger.warning("Using fallback insert method")
+        """Запасной путь: безопасная поштучная вставка с использованием _safe_insert_record."""
+        logger.warning("Using fallback insert method (safe per-record insert)")
         for item in items:
             try:
-                session.add(
-                    DropboxFile(
-                        property_id=item.get("property_id"),
-                        property_title=item.get("property_title"),
-                        property_company=item.get("property_company"),
-                        link=item.get("link"),
-                        uid=item.get("uid"),
-                        name=item.get("name"),
-                        path=item.get("path"),
-                        created_date=item.get("created_date"),
-                        modified_date=item.get("modified_date"),
-                        author=item.get("author"),
-                        size_bytes=item.get("size_bytes", 0),
-                        content_hash=item.get("content_hash"),
-                        revision=item.get("revision"),
-                        file_type=item.get("file_type"),
-                        level_in_tree=item.get("level_in_tree", 0),
-                        tree_structure=item.get("tree_structure"),
-                    )
-                )
+                await self._safe_insert_record(session, item)
             except Exception as e:
                 logger.warning(f"Error inserting record {item.get('name')}: {e}")
 

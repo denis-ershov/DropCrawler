@@ -1619,9 +1619,14 @@ class DropboxMonitor:
                 context.xml_log = None
 
     async def _cleanup(self) -> None:
-        """Закрывает соединения с БД и освобождает ресурсы (идемпотентно)."""
+        """Закрывает соединения с БД, сессию Telegram-бота и прочие ресурсы (идемпотентно)."""
         if getattr(self, "_cleanup_done", True):
             return
+        try:
+            if hasattr(self, "telegram_manager") and self.telegram_manager:
+                await self.telegram_manager.close()
+        except Exception as e:
+            logger.warning("Ошибка при закрытии Telegram: %s", e)
         try:
             if hasattr(self, "db_manager") and self.db_manager:
                 await self.db_manager.close()

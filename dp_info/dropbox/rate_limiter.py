@@ -39,8 +39,8 @@ class RateLimiter:
         max_wait_time = float(os.getenv("MAX_RATE_LIMIT_WAIT", "30.0"))
 
         async with self.lock:
+            # 1. Экспоненциальный backoff по ошибкам
             current_time = time.time()
-
             if operation_type in self.last_error_time:
                 time_since_error = current_time - self.last_error_time[operation_type]
                 error_count = self.error_counts.get(operation_type, 0)
@@ -64,18 +64,34 @@ class RateLimiter:
                         )
                         return False
 
-            if current_time - self.last_burst_reset > 60:
-                self.burst_count = 0
-                self.last_burst_reset = current_time
+            # 2. Окно в 60 секунд + защита без рекурсии
+            attempts = 0
+            while True:
+                current_time = time.time()
 
-            cutoff_time = current_time - 60
-            self.request_times = [t for t in self.request_times if t > cutoff_time]
+                if current_time - self.last_burst_reset > 60:
+                    self.burst_count = 0
+                    self.last_burst_reset = current_time
 
-            if len(self.request_times) >= self.requests_per_minute:
+                cutoff_time = current_time - 60
+                self.request_times = [t for t in self.request_times if t > cutoff_time]
+
+                if len(self.request_times) < self.requests_per_minute:
+                    break  # лимит не превышен, можно идти дальше
+
+                attempts += 1
+                if attempts > 3:
+                    logger.error(
+                        f"Too many rate limit wait attempts for {operation_type}"
+                    )
+                    return False
+
                 wait_time = min(
                     61 - (current_time - self.request_times[0]), max_wait_time
                 )
-                logger.info(f"Rate limit reached, waiting {wait_time:.1f}s")
+                logger.info(
+                    f"Rate limit reached for {operation_type}, waiting {wait_time:.1f}s (attempt {attempts})"
+                )
                 try:
                     await asyncio.wait_for(
                         asyncio.sleep(wait_time), timeout=max_wait_time + 5
@@ -83,17 +99,8 @@ class RateLimiter:
                 except asyncio.TimeoutError:
                     logger.error(f"Rate limit wait timeout after {max_wait_time}s")
                     return False
-                recursion_count = getattr(self, "_recursion_count", 0)
-                if recursion_count < 3:
-                    self._recursion_count = recursion_count + 1
-                    result = await self.wait_if_needed(operation_type)
-                    self._recursion_count = 0
-                    return result
-                logger.error(
-                    f"Too many recursive rate limit checks for {operation_type}"
-                )
-                return False
 
+            # 3. burst‑лимит и небольшой джиттер
             if self.burst_count >= self.burst_requests:
                 wait_time = min(self.min_delay, 2.0)
                 logger.debug(f"Burst limit reached, waiting {wait_time:.1f}s")

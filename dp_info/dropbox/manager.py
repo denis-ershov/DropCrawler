@@ -71,22 +71,44 @@ class DropboxManager:
         
         # Основной клиент: при app auth предпочитаем токен из файла (с автообновлением)
         if access_token:
-            self.dbx = dropbox.Dropbox(access_token)
+            # Статический токен без refresh_token
+            self.dbx = self._create_client(access_token, None)
         elif self.token_manager:
             global_data = self.token_manager.get_global_token()
             if global_data and global_data.get("access_token"):
-                self.dbx = dropbox.Dropbox(global_data["access_token"])
+                self.dbx = self._create_client(
+                    global_data.get("access_token"),
+                    global_data.get("refresh_token"),
+                )
                 logger.info("Using Dropbox token from dropbox_tokens.json (will auto-refresh when expired)")
             else:
                 self.dbx = None
         else:
             self.dbx = None
             
-        self.active_clients = {}
+        self.active_clients: dict[str, dropbox.Dropbox] = {}
         self.rate_limiter = RateLimiter()
         self.max_retries = Config.DROPBOX_MAX_RETRIES
         
         logger.info(f"DropboxManager initialized (dynamic_tokens: {self.dynamic_tokens}, max_retries: {self.max_retries})")
+
+    def _create_client(
+        self,
+        access_token: Optional[str],
+        refresh_token: Optional[str] = None,
+    ) -> dropbox.Dropbox:
+        """Создает Dropbox-клиента, по возможности с поддержкой auto-refresh."""
+        if refresh_token and self.app_key and self.app_secret:
+            # Клиент с auto-refresh через OAuth2 refresh token
+            return dropbox.Dropbox(
+                oauth2_refresh_token=refresh_token,
+                app_key=self.app_key,
+                app_secret=self.app_secret,
+            )
+        if access_token:
+            # Клиент только с access_token (без auto-refresh)
+            return dropbox.Dropbox(access_token)
+        raise ValueError("Cannot create Dropbox client without any token data")
     
     def get_client_for_link(self, shared_link: str) -> dropbox.Dropbox:
         """Получает подходящий клиент для ссылки"""
@@ -100,11 +122,17 @@ class DropboxManager:
         token_data = self.token_manager.get_token_for_link(shared_link)
         
         if token_data:
-            token = token_data.get('access_token')
-            if token and token not in self.active_clients:
-                self.active_clients[token] = dropbox.Dropbox(token)
-            if token and token in self.active_clients:
-                return self.active_clients[token]
+            access_token = token_data.get('access_token')
+            refresh_token = token_data.get('refresh_token')
+            # Стабильный ключ для клиента
+            client_key = token_data.get('id') or refresh_token or access_token
+            if client_key:
+                if client_key not in self.active_clients:
+                    self.active_clients[client_key] = self._create_client(
+                        access_token,
+                        refresh_token,
+                    )
+                return self.active_clients[client_key]
         
         # Fallback на основной токен
         if self.dbx:
@@ -209,8 +237,10 @@ class DropboxManager:
                     access_token = oauth_result.access_token
                     refresh_token = oauth_result.refresh_token
                     
-                    # Обновляем основной клиент
-                    self.dbx = dropbox.Dropbox(access_token)
+                    # Обновляем основной клиент с поддержкой auto-refresh
+                    self.dbx = self._create_client(access_token, refresh_token)
+                    # Сбрасываем кэш клиентов по ссылкам — чтобы не использовать старые инстансы
+                    self.active_clients.clear()
                     
                     logger.info("✅ Successfully processed global authorization code!")
                     logger.info(f"💾 New token: {access_token[:20]}...")
@@ -327,9 +357,16 @@ class DropboxManager:
                     access_token = self.token_manager.save_token_for_link(target_link, value)
                     logger.info(f"✅ Успешно обработан код авторизации для {link_id}")
                     
-                    # Создаем новый клиент
+                    # Создаем новый клиент для этой ссылки
                     if access_token:
-                        self.active_clients[access_token] = dropbox.Dropbox(access_token)
+                        token_data = self.token_manager.tokens.get(link_id, {})
+                        refresh_token = token_data.get("refresh_token")
+                        client_key = token_data.get("id") or refresh_token or access_token
+                        if client_key:
+                            self.active_clients[client_key] = self._create_client(
+                                access_token,
+                                refresh_token,
+                            )
                     
                     # Очищаем переменную окружения
                     del os.environ[key]
@@ -370,8 +407,9 @@ class DropboxManager:
                     access_token = oauth_result.access_token
                     refresh_token = oauth_result.refresh_token
                     
-                    # Обновляем основной клиент
-                    self.dbx = dropbox.Dropbox(access_token)
+                    # Обновляем основной клиент с поддержкой auto-refresh
+                    self.dbx = self._create_client(access_token, refresh_token)
+                    self.active_clients.clear()
                     
                     logger.info("✅ Global authorization processed successfully!")
                     logger.info(f"💾 New access token obtained")
@@ -388,7 +426,7 @@ class DropboxManager:
                             'access_token': access_token,
                             'refresh_token': refresh_token,
                             'shared_link': 'GLOBAL_ACCESS',
-                            'created_at': time.time()
+                            'created_at': time.time(),
                         }
                         self.token_manager.save_tokens()
                     
@@ -500,13 +538,13 @@ class DropboxManager:
             for token_id, token_data in self.token_manager.tokens.items():
                 refresh_token = token_data.get('refresh_token')
                 if refresh_token:
-                    logger.info(f"🔄 Attempting to refresh token using saved refresh token...")
+                    logger.info("🔄 Attempting to refresh token using saved refresh token...")
                     
                     # Используем refresh token для получения нового access token
                     new_token = await self._refresh_access_token(refresh_token)
                     if new_token:
-                        # Обновляем основной клиент
-                        self.dbx = dropbox.Dropbox(new_token)
+                        # Обновляем основной клиент с поддержкой auto-refresh
+                        self.dbx = self._create_client(new_token, refresh_token)
                         
                         # Сохраняем новый токен
                         token_data['access_token'] = new_token
@@ -555,10 +593,11 @@ class DropboxManager:
             
             for token_id, token_data in self.token_manager.tokens.items():
                 access_token = token_data.get('access_token')
-                if access_token:
+                refresh_token = token_data.get('refresh_token')
+                if access_token or refresh_token:
                     try:
-                        # Тестируем токен
-                        test_client = dropbox.Dropbox(access_token)
+                        # Тестируем токен (по возможности с auto-refresh)
+                        test_client = self._create_client(access_token, refresh_token)
                         
                         # Простой тест API
                         await asyncio.get_running_loop().run_in_executor(
