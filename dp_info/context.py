@@ -1,6 +1,7 @@
 # context.py — AnalysisContext, NotificationSettings, глобальное состояние и хелперы
 import logging
 import time
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Any, Dict, Optional
 
@@ -11,6 +12,10 @@ logger = logging.getLogger(__name__)
 
 # Глобальный XML-логгер (устанавливается из run.setup_logging)
 xml_log: Optional[Any] = None
+
+# Контекст анализа: глобальный (агрегация) и по задаче (изоляция при параллельном анализе свойств)
+_global_analysis: Optional["AnalysisContext"] = None
+_analysis_var: ContextVar[Optional["AnalysisContext"]] = ContextVar("current_analysis", default=None)
 
 
 class NotificationSettings:
@@ -151,4 +156,48 @@ class AnalysisContext:
         return summary
 
 
-current_analysis = AnalysisContext()
+def _get_global_analysis() -> "AnalysisContext":
+    """Глобальный контекст (агрегация уведомлений и статистики по всему запуску)."""
+    global _global_analysis
+    if _global_analysis is None:
+        _global_analysis = AnalysisContext()
+    return _global_analysis
+
+
+def get_current_analysis() -> "AnalysisContext":
+    """Контекст текущей задачи или глобальный. При параллельном анализе свойств у каждой задачи свой контекст."""
+    ctx = _analysis_var.get()
+    return ctx if ctx is not None else _get_global_analysis()
+
+
+def set_task_analysis_context(ctx: "AnalysisContext") -> None:
+    """Установить контекст анализа для текущей задачи (изоляция от других свойств)."""
+    _analysis_var.set(ctx)
+
+
+def reset_task_analysis_context() -> None:
+    """Сбросить контекст задачи — дальнейший доступ идёт к глобальному контексту."""
+    _analysis_var.set(None)
+
+
+def merge_task_context_to_global(task_ctx: "AnalysisContext") -> None:
+    """Перенести уведомления, ошибки и статистику из контекста задачи в глобальный (после анализа свойства)."""
+    global_ctx = _get_global_analysis()
+    global_ctx.notifications.extend(task_ctx.notifications)
+    global_ctx.errors_log.extend(task_ctx.errors_log)
+    # Суммируем только счётчики; start_time не трогаем (это метка времени глобального запуска)
+    for key in ("properties_processed", "api_requests_made", "cache_hits", "cache_misses",
+                "restricted_folders", "separate_links_created"):
+        if key in global_ctx.processing_stats and key in task_ctx.processing_stats:
+            global_ctx.processing_stats[key] += task_ctx.processing_stats[key]
+
+
+class _CurrentAnalysisProxy:
+    """Прокси к текущему контексту (задача или глобальный). Обращения current_analysis.* идут в контекст текущей задачи."""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(get_current_analysis(), name)
+
+
+# Единая точка доступа: при параллельном анализе свойств каждая задача видит свой контекст
+current_analysis: AnalysisContext = _CurrentAnalysisProxy()  # type: ignore[assignment]

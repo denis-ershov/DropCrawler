@@ -10,7 +10,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from dp_info.config import Config, SafetyConfig
-from dp_info.context import current_analysis, xml_log_safe
+from dp_info.context import (
+    AnalysisContext,
+    current_analysis,
+    get_current_analysis,
+    merge_task_context_to_global,
+    reset_task_analysis_context,
+    set_task_analysis_context,
+    xml_log_safe,
+)
 from dp_info.database.manager import DatabaseManager
 from dp_info.dropbox import DropboxManager, SkippedFolderException
 from dp_info.telegram import TelegramManager
@@ -236,10 +244,19 @@ class DropboxAnalyzer:
         logger.info("✅ Analysis data completely isolated and reset")
         
     async def analyze_property(self, property_info: Dict):
-        """ИСПРАВЛЕНО: Анализ с фильтрацией технических ошибок"""
-        
+        """ИСПРАВЛЕНО: Анализ с фильтрацией технических ошибок. Контекст изолирован по задаче (нет cross-contamination)."""
         self._current_property_info = property_info
-        
+        # Изолированный контекст для этого свойства — при параллельном анализе данные не смешиваются
+        task_ctx = AnalysisContext()
+        set_task_analysis_context(task_ctx)
+        try:
+            await self._analyze_property_impl(property_info)
+        finally:
+            merge_task_context_to_global(get_current_analysis())
+            reset_task_analysis_context()
+
+    async def _analyze_property_impl(self, property_info: Dict):
+        """Внутренняя реализация анализа одного свойства (вызывается с уже установленным task-контекстом)."""
         property_timeout = int(os.getenv('PROPERTY_TIMEOUT', '300'))
         max_retries = 2
         retry_delay = 3.0
@@ -1715,37 +1732,47 @@ class DropboxMonitor:
             ]
             
             analysis_start = time.time()
-            await asyncio.gather(*analysis_tasks, return_exceptions=True)
-            analysis_duration = time.time() - analysis_start
+            interrupted = False
+            try:
+                await asyncio.gather(*analysis_tasks, return_exceptions=True)
+            except asyncio.CancelledError:
+                interrupted = True
+                logger.info("Received interrupt (Ctrl+C), shutting down gracefully...")
+                if xml_log:
+                    xml_log.info("Получен сигнал прерывания (Ctrl+C), завершение работы...")
+                    xml_log.finalize("interrupted", "Работа прервана пользователем")
             
-            if xml_log:
-                xml_log.info(f"✅ Анализ всех свойств завершен за {analysis_duration:.2f} сек",
-                            total_properties=len(properties),
-                            processing_time=f"{analysis_duration:.2f} сек",
-                            avg_time_per_property=f"{analysis_duration/len(properties):.2f} сек")
-                xml_log.end_section("properties_analysis", "completed", f"Обработано {len(properties)} свойств")
-            
-            # Отправка уведомлений
-            if xml_log:
-                xml_log.start_section("notifications", "Отправка уведомлений")
-            
-            await self._send_final_notifications()
-            
-            if xml_log:
-                notifications_count = len(current_analysis.notifications)
-                if notifications_count > 0:
-                    xml_log.info(f"✅ Отправлено {notifications_count} уведомлений в Telegram")
-                else:
-                    xml_log.info("📭 Изменений не обнаружено, уведомления не отправлялись")
-                xml_log.end_section("notifications", "completed", f"Обработано {notifications_count} уведомлений")
-            
-            monitor_time = time.time() - monitor_start_time
-            
-            # Финальная статистика
-            self._log_final_statistics_xml(monitor_time)
-            
-            if xml_log:
-                xml_log.finalize("completed", f"Мониторинг завершен успешно за {monitor_time:.2f} сек")
+            if not interrupted:
+                analysis_duration = time.time() - analysis_start
+                
+                if xml_log:
+                    xml_log.info(f"✅ Анализ всех свойств завершен за {analysis_duration:.2f} сек",
+                                total_properties=len(properties),
+                                processing_time=f"{analysis_duration:.2f} сек",
+                                avg_time_per_property=f"{analysis_duration/len(properties):.2f} сек")
+                    xml_log.end_section("properties_analysis", "completed", f"Обработано {len(properties)} свойств")
+                
+                # Отправка уведомлений
+                if xml_log:
+                    xml_log.start_section("notifications", "Отправка уведомлений")
+                
+                await self._send_final_notifications()
+                
+                if xml_log:
+                    notifications_count = len(current_analysis.notifications)
+                    if notifications_count > 0:
+                        xml_log.info(f"✅ Отправлено {notifications_count} уведомлений в Telegram")
+                    else:
+                        xml_log.info("📭 Изменений не обнаружено, уведомления не отправлялись")
+                    xml_log.end_section("notifications", "completed", f"Обработано {notifications_count} уведомлений")
+                
+                monitor_time = time.time() - monitor_start_time
+                
+                # Финальная статистика
+                self._log_final_statistics_xml(monitor_time)
+                
+                if xml_log:
+                    xml_log.finalize("completed", f"Мониторинг завершен успешно за {monitor_time:.2f} сек")
             
         except Exception as e:
             error_msg = f"❌ Критическая ошибка в основном процессе: {e}"
@@ -2182,6 +2209,12 @@ async def main():
                 xml_log.error(f"Ошибка конфигурации: {e}", exception_type=type(e).__name__)
                 xml_log.finalize("failed", f"Ошибка конфигурации: {e}")
             
+    except asyncio.CancelledError:
+        logger.info("Received interrupt (Ctrl+C), shutting down gracefully...")
+        if xml_log:
+            xml_log.info("Получен сигнал прерывания, завершение работы...")
+            xml_log.finalize("interrupted", "Работа прервана пользователем")
+        
     except KeyboardInterrupt:
         logger.info("Received KeyboardInterrupt, shutting down...")
         if xml_log:
