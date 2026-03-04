@@ -357,8 +357,9 @@ class DatabaseManager:
     ) -> bool:
         for attempt in range(max_retries):
             try:
+                # ИСПРАВЛЕНО: Проверяем существование по property_id и uid для стабильности
                 stmt = select(DropboxFile).where(
-                    DropboxFile.link == item.get("link"),
+                    DropboxFile.property_id == item.get("property_id"),
                     DropboxFile.uid == item.get("uid"),
                 )
                 result = await session.execute(stmt)
@@ -540,6 +541,7 @@ class DatabaseManager:
                         .values(
                             name=item.get("name"),
                             path=item.get("path"),
+                            link=item.get("link"),  # ОБЯЗАТЕЛЬНО: обновляем ссылку, если она изменилась в фиде
                             created_date=item.get("created_date"),
                             modified_date=item.get("modified_date"),
                             author=item.get("author"),

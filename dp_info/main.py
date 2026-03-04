@@ -20,6 +20,7 @@ from dp_info.context import (
     xml_log_safe,
 )
 from dp_info.database.manager import DatabaseManager
+from dp_info.database.models import DropboxFile
 from dp_info.dropbox import DropboxManager, SkippedFolderException
 from dp_info.telegram import TelegramManager
 from dp_info.utils.cache import TTLCache
@@ -567,20 +568,20 @@ class DropboxAnalyzer:
         """Добавляет уведомление"""
         current_analysis.add_notification_safe(message, notification_type)
 
-    async def _get_existing_records_safely(self, session, link: str) -> Dict[str, any]:
-        """Безопасно получает существующие записи из базы данных"""
+    async def _get_existing_records_safely(self, session, property_id: str) -> Dict[str, any]:
+        """Безопасно получает существующие записи из базы данных по property_id"""
         try:
             from sqlalchemy import select
             
-            stmt = select(DropboxFile).where(DropboxFile.link == link)
+            stmt = select(DropboxFile).where(DropboxFile.property_id == property_id)
             result = await session.execute(stmt)
             records = result.scalars().all()
             
-            logger.debug(f"Found {len(records)} existing records for link")
+            logger.debug(f"Found {len(records)} existing records for property_id {property_id}")
             return {rec.uid: rec for rec in records}
             
         except Exception as e:
-            logger.error(f"Error fetching existing records: {e}")
+            logger.error(f"Error fetching existing records for property {property_id}: {e}")
             return {}
 
     async def _insert_new_records_safely(self, session, new_records: List[Dict]) -> int:
@@ -914,8 +915,50 @@ class DropboxAnalyzer:
             
             # Генерируем уведомления только если есть значимые изменения
             if new_count > 0 and new_items:
-                new_message = self._format_new_files_message_safe(new_items, property_info)
-                self.add_notification(new_message, "new_file")
+                # Фильтруем старые файлы из уведомлений о новых файлах.
+                # Используем максимальную из дат (modified_date, created_date) как
+                # дату «актуальности» файла. Папки и файлы без дат не фильтруем.
+                filtered_new_items = []
+                current_time = datetime.now(timezone.utc)
+                # Порог в днях (по умолчанию 3 дня)
+                threshold_days = int(os.getenv('NEW_FILE_NOTIFICATION_THRESHOLD_DAYS', '3'))
+                
+                def _make_aware(dt):
+                    if dt is None:
+                        return None
+                    if dt.tzinfo is None:
+                        return dt.replace(tzinfo=timezone.utc)
+                    return dt.astimezone(timezone.utc)
+
+                for item in new_items:
+                    mod_date = _make_aware(item.get('modified_date'))
+                    created_date = _make_aware(item.get('created_date'))
+                    
+                    # Берём самую свежую из двух дат
+                    candidate_dates = [d for d in (mod_date, created_date) if d is not None]
+                    
+                    if candidate_dates:
+                        newest_date = max(candidate_dates)
+                        days_old = (current_time - newest_date).days
+                        if days_old <= threshold_days:
+                            filtered_new_items.append(item)
+                        else:
+                            logger.info(
+                                f"Skipping notification for old file found for first time: "
+                                f"{item.get('name')} ({days_old} days old, newest date: {newest_date.date()})"
+                            )
+                    else:
+                        # Нет ни одной даты — considéré nouveau только для файлов (не папок)
+                        if item.get('file_type') != 'folder':
+                            filtered_new_items.append(item)
+                        else:
+                            logger.debug(f"Skipping folder without dates from notification: {item.get('name')}")
+
+                if filtered_new_items:
+                    new_message = self._format_new_files_message_safe(filtered_new_items, property_info)
+                    self.add_notification(new_message, "new_file")
+                else:
+                    logger.info(f"All {len(new_items)} new files were older than {threshold_days} days. No notification sent.")
             
             if updated_count > 0 and updated_items and changes:
                 updated_message = self._format_updated_files_message_safe(updated_items, changes, property_info)
@@ -955,8 +998,8 @@ class DropboxAnalyzer:
             property_id = items[0]['property_id']
             
             async with self.db.get_session() as session:
-                # Получаем существующие записи
-                existing_records = await self._get_existing_records_safely(session, link)
+                # Получаем существующие записи (теперь по property_id для стабильности при смене ссылок)
+                existing_records = await self._get_existing_records_safely(session, property_id)
                 
                 new_records = []
                 updated_records = []
@@ -966,9 +1009,27 @@ class DropboxAnalyzer:
                 
                 current_uids = {item['uid'] for item in items}
                 
+                # Строим вспомогательный словарь по (name, path) для fallback-поиска
+                # при нестабильных UID (например, shared-links без path_display)
+                existing_by_name_path = {
+                    (rec.name, rec.path): rec
+                    for rec in existing_records.values()
+                }
+                
                 # Разделяем на новые и обновляемые
                 for item in items:
                     existing = existing_records.get(item['uid'])
+                    
+                    # Fallback: если UID не совпал — ищем по name+path
+                    if not existing:
+                        existing = existing_by_name_path.get(
+                            (item.get('name'), item.get('path'))
+                        )
+                        if existing:
+                            logger.debug(
+                                f"UID mismatch fallback match by name+path: "
+                                f"{item.get('name')} (old uid: {existing.uid}, new uid: {item['uid']})"
+                            )
                     
                     if existing:
                         # Проверяем изменения
